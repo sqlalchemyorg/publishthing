@@ -17,6 +17,7 @@ def run_sync(
     gh: github.GithubRepo,
     tag_template: str,
     receive_changelog_entries: Callable,
+    draft: bool = False,
 ) -> None:
 
     # read rst file
@@ -82,6 +83,10 @@ def run_sync(
             )
 
         entry_exists = gh.get_release_by_tag(tag)
+        if not entry_exists and draft:
+            # the lookup by tag doesn't return drafts; look for one so that
+            # running again updates it rather than creating a second one
+            entry_exists = gh.get_draft_release_by_tag(tag)
 
         if entry_exists:
             print(
@@ -100,7 +105,9 @@ def run_sync(
             # "target_commitish": "main",
             "name": formatted_release,
             "body": release_text,
-            "draft": False,
+            # a release that's already published stays published
+            "draft": draft
+            and (not entry_exists or bool(entry_exists["draft"])),
             "prerelease": is_prerelease,
         }
 
@@ -136,6 +143,11 @@ def main(argv: Optional[List[str]] = None) -> None:
         type=str,
         help="render changelog only for version given",
     )
+    parser.add_argument(
+        "--draft",
+        action="store_true",
+        help="create new releases as drafts, to be published separately",
+    )
     parser.add_argument("--access-token", type=str, help="oauth access token")
 
     opts = parser.parse_args(argv)
@@ -147,4 +159,6 @@ def main(argv: Optional[List[str]] = None) -> None:
             opts.filename, opts.config, receive_sections, opts.version
         )
 
-    run_sync(gh, opts.tag_template, receive_changelog_entries)
+    run_sync(
+        gh, opts.tag_template, receive_changelog_entries, draft=opts.draft
+    )

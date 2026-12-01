@@ -260,6 +260,17 @@ class GithubRepo:
         else:
             return resp.json()
 
+    def get_draft_release_by_tag(
+        self, tagname: str
+    ) -> Optional[GithubJsonRec]:
+        url = "https://api.github.com/repos/%s/releases?per_page=100" % (
+            self.repo,
+        )
+        for release in self._yield_with_links(url):
+            if release["draft"] and release["tag_name"] == tagname:
+                return release
+        return None
+
     def edit_release(self, release_id: str, release: GithubJsonRec) -> None:
         url = "https://api.github.com/repos/%s/releases/%s" % (
             self.repo,
