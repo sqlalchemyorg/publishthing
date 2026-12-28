@@ -1,8 +1,11 @@
 """Close pull requests that weren't authorized by a labeled issue.
 
 A pull request is authorized if it references an issue in the same repo
-that is open and carries the "open for pull requests" label.  Anything
-else is commented on and closed as soon as it is opened.
+that is open and carries the "open for pull requests" label.  A
+maintainer may narrow that issue to specific contributors by commenting
+"Reserved for @username"; anyone else is then closed and told who the
+issue is held for.  Anything else is commented on and closed as soon as
+it is opened.
 
 Registered from the webhook wsgi app alongside the other handlers::
 
@@ -132,7 +135,10 @@ def github_hook(
         )
 
         if result.action == "allow":
-            if result.reason == util.ALLOW_QUALIFIED_ISSUE:
+            if result.reason in (
+                util.ALLOW_QUALIFIED_ISSUE,
+                util.ALLOW_RESERVED_ISSUE,
+            ):
                 _claim_issue(
                     gh_repo, number, result.issue, label, review_label
                 )

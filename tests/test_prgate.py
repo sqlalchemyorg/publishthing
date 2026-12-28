@@ -26,19 +26,30 @@ class FakeRepo:
         self,
         issues: Optional[Dict[int, Dict[str, Any]]] = None,
         permission: Optional[str] = None,
+        comments: Optional[List[Any]] = None,
+        user_permissions: Optional[Dict[str, str]] = None,
     ) -> None:
         self.issues = issues or {}
         self.permission = permission
+        self.comments = list(comments or ())
+        self.user_permissions = user_permissions or {}
         self.requested: List[str] = []
 
     def get_user_permission(self, username: str) -> Optional[Dict[str, Any]]:
-        if self.permission is None:
+        permission = self.user_permissions.get(username, self.permission)
+        if permission is None:
             return None
-        return {"permission": self.permission}
+        return {"permission": permission}
 
     def get_issue(self, issue_number: str) -> Optional[Dict[str, Any]]:
         self.requested.append(issue_number)
         return self.issues.get(int(issue_number))
+
+    def get_issue_comments(self, issue_number: str) -> List[Dict[str, Any]]:
+        return [
+            rec if isinstance(rec, dict) else {"body": rec}
+            for rec in self.comments
+        ]
 
 
 def issue(
@@ -469,3 +480,103 @@ def test_other_pr_labels_do_not_override():
         repo, REPO, "someone", "fix", "", LABEL, pr_labels=["bug", "typing"]
     )
     assert result == util.GateResult("close", util.CLOSE_NO_ISSUE, None)
+
+
+def issue_comment(body: str, login: str = "maintainer") -> Dict[str, Any]:
+    return {"body": body, "user": {"login": login}}
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ("Reserved for @alice", ("alice",)),
+        ("this issue is reserved for: @Alice.", ("Alice",)),
+        ("RESERVED FOR @alice and @bob", ("alice", "bob")),
+        ("Reserved for @alice, @bob", ("alice", "bob")),
+        # a later mention in the same sentence isn't part of the list
+        ("Reserved for @alice, thanks @bob for the report", ("alice",)),
+        # examples in code aren't directives
+        ("```\nReserved for @alice\n```", ()),
+        ("`Reserved for @alice`", ()),
+        ("nothing to see here @alice", ()),
+        ("", ()),
+        (None, ()),
+    ],
+)
+def test_parse_reservation(body, expected):
+    assert util.parse_reservation(body) == expected
+
+
+def test_reserved_issue_allows_the_reserved_user():
+    repo = FakeRepo(
+        {5: issue(labels=[LABEL])},
+        user_permissions={"maintainer": "write"},
+        comments=[issue_comment("Reserved for @alice")],
+    )
+    result = util.evaluate_pr(repo, REPO, "ALICE", "fix", "#5", LABEL)
+    assert result == util.GateResult("allow", util.ALLOW_RESERVED_ISSUE, 5)
+
+
+def test_reserved_issue_closes_another_user():
+    repo = FakeRepo(
+        {5: issue(labels=[LABEL])},
+        user_permissions={"maintainer": "write"},
+        comments=[issue_comment("Reserved for @alice")],
+    )
+    result = util.evaluate_pr(repo, REPO, "bob", "fix", "#5", LABEL)
+    assert result == util.GateResult(
+        "close", util.CLOSE_ISSUE_RESERVED, 5, ("alice",)
+    )
+
+
+def test_reservation_accepts_multiple_users():
+    repo = FakeRepo(
+        {5: issue(labels=[LABEL])},
+        user_permissions={"maintainer": "write"},
+        comments=[issue_comment("Reserved for @alice and @bob")],
+    )
+    result = util.evaluate_pr(repo, REPO, "bob", "fix", "#5", LABEL)
+    assert result == util.GateResult("allow", util.ALLOW_RESERVED_ISSUE, 5)
+
+
+def test_reservation_from_non_maintainer_is_ignored():
+    repo = FakeRepo(
+        {5: issue(labels=[LABEL])},
+        user_permissions={"maintainer": "write", "random": "read"},
+        comments=[issue_comment("Reserved for @alice", login="random")],
+    )
+    result = util.evaluate_pr(repo, REPO, "bob", "fix", "#5", LABEL)
+    assert result == util.GateResult("allow", util.ALLOW_QUALIFIED_ISSUE, 5)
+
+
+def test_last_maintainer_reservation_wins():
+    repo = FakeRepo(
+        {5: issue(labels=[LABEL])},
+        user_permissions={"maintainer": "write", "random": "read"},
+        comments=[
+            issue_comment("Reserved for @alice"),
+            issue_comment("Reserved for @bob", login="random"),
+            issue_comment("Reserved for @bob"),
+        ],
+    )
+    assert util.evaluate_pr(
+        repo, REPO, "bob", "fix", "#5", LABEL
+    ) == util.GateResult("allow", util.ALLOW_RESERVED_ISSUE, 5)
+    assert util.evaluate_pr(
+        repo, REPO, "alice", "fix", "#5", LABEL
+    ) == util.GateResult("close", util.CLOSE_ISSUE_RESERVED, 5, ("bob",))
+
+
+def test_later_non_maintainer_reservation_does_not_override():
+    repo = FakeRepo(
+        {5: issue(labels=[LABEL])},
+        user_permissions={"maintainer": "write", "random": "read"},
+        comments=[
+            issue_comment("Reserved for @alice"),
+            issue_comment("Reserved for @bob", login="random"),
+        ],
+    )
+    result = util.evaluate_pr(repo, REPO, "bob", "fix", "#5", LABEL)
+    assert result == util.GateResult(
+        "close", util.CLOSE_ISSUE_RESERVED, 5, ("alice",)
+    )

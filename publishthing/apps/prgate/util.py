@@ -1,9 +1,11 @@
 import re
 from typing import Callable
+from typing import Dict
 from typing import Iterable
 from typing import List
 from typing import NamedTuple
 from typing import Optional
+from typing import Tuple
 
 from ... import github
 
@@ -34,6 +36,7 @@ ALLOW_APPROVED = "approved"
 ALLOW_MAINTAINER = "maintainer"
 ALLOW_EXEMPT_USER = "exempt_user"
 ALLOW_QUALIFIED_ISSUE = "qualified_issue"
+ALLOW_RESERVED_ISSUE = "reserved_issue"
 ALLOW_EXISTING_CLAIM = "existing_claim"
 
 # reasons a pull request was closed, in increasing order of specificity;
@@ -44,6 +47,7 @@ CLOSE_NO_ISSUE = "no_issue"
 CLOSE_ISSUE_CLOSED = "issue_closed"
 CLOSE_ISSUE_UNLABELED = "issue_unlabeled"
 CLOSE_ISSUE_IN_REVIEW = "issue_in_review"
+CLOSE_ISSUE_RESERVED = "issue_reserved"
 CLOSE_ISSUE_DENIED = "issue_denied"
 
 _CLOSE_SPECIFICITY = {
@@ -51,7 +55,8 @@ _CLOSE_SPECIFICITY = {
     CLOSE_ISSUE_CLOSED: 1,
     CLOSE_ISSUE_UNLABELED: 2,
     CLOSE_ISSUE_IN_REVIEW: 3,
-    CLOSE_ISSUE_DENIED: 4,
+    CLOSE_ISSUE_RESERVED: 4,
+    CLOSE_ISSUE_DENIED: 5,
 }
 
 _FENCED_CODE = re.compile(r"^(```|~~~).*?^\1", re.S | re.M)
@@ -64,19 +69,35 @@ _HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
 # body is stripped of code blocks before this ever runs.
 _HASH_REFERENCE = re.compile(r"(?<![\w/#])#(\d+)\b")
 
+# a maintainer reserves an issue for one contributor by commenting
+# "Reserved for @username".  the separator/plural support is limited to
+# mentions immediately following the phrase so that a later mention in
+# the same sentence, such as "thanks @someone for the report", isn't
+# mistaken for part of the reservation.
+_RESERVATION = re.compile(
+    r"\breserved\s+for(?:\s+only)?\s*:?\s*"
+    r"(@[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?"
+    r"(?:\s*(?:,|and|&)\s*@[A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?)*)",
+    re.I,
+)
+_USERNAME = re.compile(r"@([A-Za-z0-9][A-Za-z0-9-]*(?:\[bot\])?)")
+
 
 class GateResult(NamedTuple):
     """The decision for a single pull request.
 
     ``action`` is "allow" or "close"; ``reason`` is one of the ALLOW_ /
     CLOSE_ constants above, and ``issue`` is the issue number the
-    decision was based on, if there was one.
+    decision was based on, if there was one.  ``reserved_for`` carries
+    the logins an issue's label is reserved for when that affected the
+    decision.
 
     """
 
     action: str
     reason: str
     issue: Optional[int]
+    reserved_for: Tuple[str, ...] = ()
 
 
 def pr_is_opened_or_reopened(event: github.GithubEvent) -> bool:
@@ -115,6 +136,62 @@ def is_maintainer_reopen(
         return False
 
     return user_has_write_permission(gh_repo, sender)
+
+
+def parse_reservation(body: Optional[str]) -> Tuple[str, ...]:
+    """Return the logins a comment reserves an issue for.
+
+    Recognizes a maintainer saying "Reserved for @username" (or
+    "reserved for: @username", case-insensitively), with optional
+    comma/"and" separated additional mentions immediately after the
+    phrase.  Returns an empty tuple when there's no such directive.
+
+    """
+
+    if not body:
+        return ()
+
+    match = _RESERVATION.search(strip_noncontent(body))
+    if match is None:
+        return ()
+
+    seen = set()
+    names = []
+    for name in _USERNAME.findall(match.group(1)):
+        key = name.lower()
+        if key not in seen:
+            seen.add(key)
+            names.append(name)
+    return tuple(names)
+
+
+def find_issue_reservation(
+    gh_repo: github.GithubRepo, issue_number: str
+) -> Tuple[str, ...]:
+    """Return the logins an issue's label is currently reserved for.
+
+    Only comments from users with write permission count, and the last
+    such comment wins, so a maintainer can change the reservation by
+    commenting again.  An issue with no reservation comment is open to
+    any author, exactly as before.
+
+    """
+
+    reservation: Tuple[str, ...] = ()
+    maintainers: Dict[str, bool] = {}
+    for comment in gh_repo.get_issue_comments(str(issue_number)):
+        users = parse_reservation(comment.get("body"))
+        if not users:
+            continue
+        login = (comment.get("user") or {}).get("login") or ""
+        if not login:
+            continue
+        key = login.lower()
+        if key not in maintainers:
+            maintainers[key] = user_has_write_permission(gh_repo, login)
+        if maintainers[key]:
+            reservation = users
+    return reservation
 
 
 def strip_noncontent(text: str) -> str:
@@ -235,6 +312,11 @@ def evaluate_pr(
     installed by a maintainer.  Matching is case-insensitive, as github
     logins are.
 
+    An issue carrying ``label`` may also be reserved for specific
+    logins by a maintainer comment (see ``find_issue_reservation``).
+    Only those logins qualify then; anyone else is closed with the
+    reservation reason so the message can say who it is held for.
+
     """
 
     if approved_label.lower() in {name.lower() for name in pr_labels or ()}:
@@ -278,6 +360,17 @@ def evaluate_pr(
             return GateResult("close", CLOSE_ISSUE_DENIED, number)
 
         if label_key in names:
+            reserved = find_issue_reservation(gh_repo, str(number))
+            if reserved:
+                if author.lower() in {name.lower() for name in reserved}:
+                    return GateResult("allow", ALLOW_RESERVED_ISSUE, number)
+                best = _more_specific(
+                    best,
+                    GateResult(
+                        "close", CLOSE_ISSUE_RESERVED, number, reserved
+                    ),
+                )
+                continue
             return GateResult("allow", ALLOW_QUALIFIED_ISSUE, number)
 
         if review_label_key in names:

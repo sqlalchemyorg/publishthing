@@ -13,6 +13,7 @@ the rendered comment.
 """
 
 from typing import Optional
+from typing import Tuple
 
 from . import util
 
@@ -96,6 +97,13 @@ _STEPS_DENIED = (
     "something else, look for an issue marked **%(label)s**."
 )
 
+_STEPS_RESERVED = (
+    "This pull request references issue #%(issue)s, which is marked "
+    "**%(label)s** but is reserved for %(reserved)s, so I'm closing "
+    "it automatically. If you think that's a mistake, please say so on "
+    "#%(issue)s rather than opening another pull request."
+)
+
 _NOT_A_JUDGMENT = (
     "This is automatic and procedural. It isn't a judgment on your "
     "change, and nothing you've written here is lost."
@@ -138,6 +146,10 @@ _REOPEN_DETAIL = {
     util.CLOSE_ISSUE_IN_REVIEW: (
         "Note that #%(issue)s is already marked **%(review_label)s**, "
         "possibly for another pull request; its labels were left alone."
+    ),
+    util.CLOSE_ISSUE_RESERVED: (
+        "Note that #%(issue)s is reserved for %(reserved)s; its labels "
+        "were left alone."
     ),
     util.CLOSE_ISSUE_DENIED: (
         "Note that #%(issue)s is marked **%(deny_label)s**; its labels "
@@ -189,6 +201,7 @@ def reopen_approved_message(
         "issue": result.issue,
         "review_label": review_label,
         "deny_label": deny_label,
+        "reserved": _format_users(result.reserved_for),
     }
     detail = _REOPEN_DETAIL.get(
         result.reason, _REOPEN_DETAIL[util.CLOSE_NO_ISSUE]
@@ -237,6 +250,13 @@ def accepted_message(issue: int, label: str, review_label: str) -> str:
     )
 
 
+def _format_users(users: Tuple[str, ...]) -> str:
+    mentions = ["@%s" % user for user in users]
+    if len(mentions) <= 1:
+        return "".join(mentions)
+    return "%s and %s" % (", ".join(mentions[:-1]), mentions[-1])
+
+
 def close_message(
     result: util.GateResult,
     label: str,
@@ -252,6 +272,7 @@ def close_message(
         "review_label": review_label,
         "deny_label": deny_label,
         "issue": result.issue,
+        "reserved": _format_users(result.reserved_for),
         # deliberately not a number: text copied out of this comment
         # into a pull request body must not read as a real reference to
         # whatever issue happens to have that number.
@@ -264,6 +285,8 @@ def close_message(
         steps = _STEPS_CLOSED
     elif result.reason == util.CLOSE_ISSUE_IN_REVIEW:
         steps = _STEPS_IN_REVIEW
+    elif result.reason == util.CLOSE_ISSUE_RESERVED:
+        steps = _STEPS_RESERVED
     elif result.reason == util.CLOSE_ISSUE_DENIED:
         steps = _STEPS_DENIED
     else:

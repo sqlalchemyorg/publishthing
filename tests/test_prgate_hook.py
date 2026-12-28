@@ -31,11 +31,13 @@ class FakeRepo:
         permission: Optional[str] = None,
         comments: Optional[List[str]] = None,
         user_permissions: Optional[Dict[str, str]] = None,
+        issue_comments: Optional[List[Any]] = None,
     ) -> None:
         self.issues = issues or {}
         self.permission = permission
         self.user_permissions = user_permissions or {}
         self.comments = list(comments or ())
+        self.issue_comments = list(issue_comments or ())
         self.closed: List[str] = []
         self.labels_added: List[Any] = []
         self.labels_removed: List[Any] = []
@@ -50,6 +52,11 @@ class FakeRepo:
         return self.issues.get(int(issue_number))
 
     def get_issue_comments(self, issue_number: str) -> List[Dict[str, Any]]:
+        if int(issue_number) in self.issues:
+            return [
+                rec if isinstance(rec, dict) else {"body": rec}
+                for rec in self.issue_comments
+            ]
         return [{"body": body} for body in self.comments]
 
     def publish_issue_comment(self, issue_number: str, message: str) -> None:
@@ -602,3 +609,52 @@ def test_denied_issue_closes_the_pr():
     # added; on a denied issue that's exactly the wrong instruction
     assert "Once a maintainer adds the label" not in comment
     assert "Wait for a maintainer to add" not in comment
+
+
+def issue_comment(body: str, login: str = "maintainer") -> Any:
+    return {"body": body, "user": {"login": login}}
+
+
+def reserved_issue_repo() -> FakeRepo:
+    return FakeRepo(
+        {5: {"state": "open", "labels": [{"name": LABEL}]}},
+        user_permissions={"maintainer": "admin"},
+        issue_comments=[issue_comment("Reserved for @alice")],
+    )
+
+
+def test_reserved_user_can_open_the_pr_and_claims_the_issue():
+    gh_repo = reserved_issue_repo()
+    run(gh_repo, make_event(body="Fixes: #5", sender="alice"))
+
+    assert gh_repo.closed == []
+    assert gh_repo.labels_added == [("5", [REVIEW_LABEL])]
+    assert gh_repo.labels_removed == [("5", LABEL)]
+
+
+def test_other_user_is_closed_and_told_who_it_is_reserved_for():
+    gh_repo = reserved_issue_repo()
+    run(gh_repo, make_event(body="Fixes: #5", sender="bob"))
+
+    assert gh_repo.closed == ["7"]
+    assert gh_repo.labels_added == []
+    assert gh_repo.labels_removed == []
+
+    comment = gh_repo.comments[0]
+    assert util.CLOSE_ISSUE_RESERVED in comment
+    assert LABEL in comment
+    assert "reserved for @alice" in comment
+
+
+def test_maintainer_reopen_of_reserved_pr_says_issue_was_reserved():
+    gh_repo = reserved_issue_repo()
+    run(gh_repo, make_event(body="Fixes: #5", sender="bob"))
+    assert gh_repo.closed == ["7"]
+
+    run(gh_repo, maintainer_reopen(body="Fixes: #5"))
+
+    assert gh_repo.closed == ["7"]
+    assert gh_repo.labels_added == [("7", [APPROVED_LABEL])]
+    comment = gh_repo.comments[-1]
+    assert "@alice" in comment
+    assert "doesn't reference an issue" not in comment
