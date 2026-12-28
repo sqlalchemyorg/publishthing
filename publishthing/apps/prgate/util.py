@@ -1,4 +1,5 @@
 import re
+from typing import Any
 from typing import Callable
 from typing import Dict
 from typing import Iterable
@@ -165,15 +166,39 @@ def parse_reservation(body: Optional[str]) -> Tuple[str, ...]:
     return tuple(names)
 
 
+def _issue_assignees(issue: Dict[str, Any]) -> Tuple[str, ...]:
+    seen = set()
+    names = []
+    candidates = []
+    for rec in issue.get("assignees") or ():
+        if isinstance(rec, dict):
+            candidates.append(rec.get("login"))
+    # some responses only carry the legacy single-assignee field
+    assignee = issue.get("assignee")
+    if isinstance(assignee, dict):
+        candidates.append(assignee.get("login"))
+    for login in candidates:
+        if not login:
+            continue
+        key = login.lower()
+        if key not in seen:
+            seen.add(key)
+            names.append(login)
+    return tuple(names)
+
+
 def find_issue_reservation(
-    gh_repo: github.GithubRepo, issue_number: str
+    gh_repo: github.GithubRepo,
+    issue_number: str,
+    issue: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, ...]:
     """Return the logins an issue's label is currently reserved for.
 
-    Only comments from users with write permission count, and the last
-    such comment wins, so a maintainer can change the reservation by
-    commenting again.  An issue with no reservation comment is open to
-    any author, exactly as before.
+    A maintainer comment (see ``parse_reservation``) wins when there is
+    one; only comments from users with write permission count, and the
+    last such comment wins, so a maintainer can change the reservation
+    by commenting again.  Otherwise the issue's assignees reserve it.
+    An issue with neither is open to any author, exactly as before.
 
     """
 
@@ -191,7 +216,14 @@ def find_issue_reservation(
             maintainers[key] = user_has_write_permission(gh_repo, login)
         if maintainers[key]:
             reservation = users
-    return reservation
+    if reservation:
+        return reservation
+
+    if issue is None:
+        issue = gh_repo.get_issue(str(issue_number))
+    if not issue:
+        return ()
+    return _issue_assignees(issue)
 
 
 def strip_noncontent(text: str) -> str:
@@ -313,9 +345,10 @@ def evaluate_pr(
     logins are.
 
     An issue carrying ``label`` may also be reserved for specific
-    logins by a maintainer comment (see ``find_issue_reservation``).
-    Only those logins qualify then; anyone else is closed with the
-    reservation reason so the message can say who it is held for.
+    logins by a maintainer comment or by being assigned (see
+    ``find_issue_reservation``).  Only those logins qualify then;
+    anyone else is closed with the reservation reason so the message
+    can say who it is held for.
 
     """
 
@@ -360,7 +393,7 @@ def evaluate_pr(
             return GateResult("close", CLOSE_ISSUE_DENIED, number)
 
         if label_key in names:
-            reserved = find_issue_reservation(gh_repo, str(number))
+            reserved = find_issue_reservation(gh_repo, str(number), issue)
             if reserved:
                 if author.lower() in {name.lower() for name in reserved}:
                     return GateResult("allow", ALLOW_RESERVED_ISSUE, number)

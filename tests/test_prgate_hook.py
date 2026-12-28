@@ -658,3 +658,23 @@ def test_maintainer_reopen_of_reserved_pr_says_issue_was_reserved():
     comment = gh_repo.comments[-1]
     assert "@alice" in comment
     assert "doesn't reference an issue" not in comment
+
+
+def test_assignee_reserves_the_issue_without_a_comment():
+    assigned = {
+        5: {
+            "state": "open",
+            "labels": [{"name": LABEL}],
+            "assignees": [{"login": "alice"}],
+        }
+    }
+
+    closed_repo = FakeRepo(assigned)
+    run(closed_repo, make_event(body="Fixes: #5", sender="bob"))
+    assert closed_repo.closed == ["7"]
+    assert "reserved for @alice" in closed_repo.comments[0]
+
+    allowed_repo = FakeRepo(assigned)
+    run(allowed_repo, make_event(body="Fixes: #5", sender="alice"))
+    assert allowed_repo.closed == []
+    assert allowed_repo.labels_added == [("5", [REVIEW_LABEL])]

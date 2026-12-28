@@ -580,3 +580,79 @@ def test_later_non_maintainer_reservation_does_not_override():
     assert result == util.GateResult(
         "close", util.CLOSE_ISSUE_RESERVED, 5, ("alice",)
     )
+
+
+def test_assigned_issue_allows_the_assignee():
+    repo = FakeRepo(
+        {
+            5: dict(
+                issue(labels=[LABEL]),
+                assignees=[{"login": "alice"}],
+            )
+        }
+    )
+    result = util.evaluate_pr(repo, REPO, "ALICE", "fix", "#5", LABEL)
+    assert result == util.GateResult("allow", util.ALLOW_RESERVED_ISSUE, 5)
+
+
+def test_assigned_issue_closes_another_user():
+    repo = FakeRepo(
+        {
+            5: dict(
+                issue(labels=[LABEL]),
+                assignees=[{"login": "alice"}],
+            )
+        }
+    )
+    result = util.evaluate_pr(repo, REPO, "bob", "fix", "#5", LABEL)
+    assert result == util.GateResult(
+        "close", util.CLOSE_ISSUE_RESERVED, 5, ("alice",)
+    )
+
+
+def test_multiple_assignees_are_all_allowed():
+    repo = FakeRepo(
+        {
+            5: dict(
+                issue(labels=[LABEL]),
+                assignees=[{"login": "alice"}, {"login": "bob"}],
+            )
+        }
+    )
+    for author in ("alice", "bob"):
+        result = util.evaluate_pr(repo, REPO, author, "fix", "#5", LABEL)
+        assert result == util.GateResult("allow", util.ALLOW_RESERVED_ISSUE, 5)
+
+
+def test_legacy_single_assignee_is_recognized():
+    repo = FakeRepo(
+        {
+            5: dict(
+                issue(labels=[LABEL]),
+                assignee={"login": "alice"},
+            )
+        }
+    )
+    result = util.evaluate_pr(repo, REPO, "bob", "fix", "#5", LABEL)
+    assert result == util.GateResult(
+        "close", util.CLOSE_ISSUE_RESERVED, 5, ("alice",)
+    )
+
+
+def test_comment_reservation_overrides_assignee():
+    repo = FakeRepo(
+        {
+            5: dict(
+                issue(labels=[LABEL]),
+                assignees=[{"login": "bob"}],
+            )
+        },
+        user_permissions={"maintainer": "write"},
+        comments=[issue_comment("Reserved for @alice")],
+    )
+    assert util.evaluate_pr(
+        repo, REPO, "alice", "fix", "#5", LABEL
+    ) == util.GateResult("allow", util.ALLOW_RESERVED_ISSUE, 5)
+    assert util.evaluate_pr(
+        repo, REPO, "bob", "fix", "#5", LABEL
+    ) == util.GateResult("close", util.CLOSE_ISSUE_RESERVED, 5, ("alice",))
